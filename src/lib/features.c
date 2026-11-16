@@ -36,6 +36,22 @@ void faup_features_init(faup_features_t* features)
 	features->fragment.pos           = -1;
 	features->tld.pos                = -1;
 
+	/* Sizes must be reset too: a field whose pos is set but whose size is not
+	 * recomputed on this decode would otherwise keep the size of the previous
+	 * URL and output would read past the current buffer. */
+	features->scheme.size             = 0;
+	features->hierarchical.size       = 0;
+	features->credential.size         = 0;
+	features->host.size               = 0;
+	features->subdomain.size          = 0;
+	features->domain.size             = 0;
+	features->domain_without_tld.size = 0;
+	features->port.size               = 0;
+	features->resource_path.size      = 0;
+	features->query_string.size       = 0;
+	features->fragment.size           = 0;
+	features->tld.size                = 0;
+
 	features->scheme.field             = FAUP_FEATURES_FIELD_SCHEME;
 	features->hierarchical.field       = FAUP_FEATURES_FIELD_HIERARCHICAL;
 	features->credential.field         = FAUP_FEATURES_FIELD_CREDENTIAL;
@@ -79,6 +95,18 @@ int faup_features_errors_lookup(faup_features_t const* url_features)
 	return 0;
 }
 
+
+/* True when url[from, to) contains only hexadecimal digits and colons */
+static bool faup_features_is_hex_and_colons(const char *url, ssize_t from, ssize_t to)
+{
+	ssize_t i;
+	if (from < 0) return false;
+	for (i = from; i < to; i++) {
+		if ((url[i] != ':') && !isxdigit((unsigned char)url[i])) return false;
+	}
+	return true;
+}
+
 void faup_features_find(faup_handler_t *fh, const char *url, const size_t url_len)
 {
 	faup_features_t* url_features = &fh->faup.features;
@@ -92,6 +120,7 @@ void faup_features_find(faup_handler_t *fh, const char *url, const size_t url_le
 
 	faup_last_slash_t last_slash_meaning = FAUP_LAST_SLASH_NOTFOUND;
 	char host_is_ipv6 = 0;
+	char host_is_bare_ipv6 = 0; /* IPv6 literal without brackets: ends at '/', '?' or '#' */
 
 	ssize_t current_pos = 0;
 	ssize_t buffer_pos = 0;
@@ -118,8 +147,14 @@ void faup_features_find(faup_handler_t *fh, const char *url, const size_t url_le
 		/* printf("reading %c, bufferpos=%d\n", c, buffer_pos); */
 
 		if (host_is_ipv6 && c != ']') {
-			current_pos++;
-		        continue;
+			if (host_is_bare_ipv6 && ((c == '/') || (c == '?') || (c == '#'))) {
+				/* End of the unbracketed literal: this char is processed normally */
+				host_is_ipv6 = 0;
+				host_is_bare_ipv6 = 0;
+			} else {
+				current_pos++;
+				continue;
+			}
 		}
 
 		switch(c) {
@@ -135,7 +170,7 @@ void faup_features_find(faup_handler_t *fh, const char *url, const size_t url_le
 						last_slash_meaning = FAUP_LAST_SLASH_HIERARCHICAL;
 						url_features->hierarchical.pos = current_pos -1;
 						c = get_last_c(url_o, current_pos - 1);
-						if (isalpha(c)) {
+						if (isalnum(c)) {
 							url_features->scheme.pos = 0;
 						}
 						url_features->host.pos = -1; /* So finally we don't start with a host */
@@ -215,12 +250,21 @@ void faup_features_find(faup_handler_t *fh, const char *url, const size_t url_le
 						    if (url_features->host.pos < 0) {
 						      url_features->host.pos = current_pos;
 						      host_is_ipv6 = 1;
-						      fh->faup.url_type = FAUP_URL_IPV6;
+						      host_is_bare_ipv6 = 1;
+						      /* url_type is decided by faup_decode() once the literal is validated */
 						    }
 
 						  }
 						}
 					}
+				} else if (!host_is_ipv6 && (last_slash_meaning < FAUP_LAST_SLASH_AFTER_DOMAIN)
+					   && faup_features_exist(url_features->host) && !faup_features_exist(url_features->credential)
+					   && faup_features_is_hex_and_colons(url_o, url_features->host.pos, current_pos)) {
+					/* A second ':' in the authority, with only hex digits and colons so far:
+					 * this is an IPv6 literal without brackets ("2001:db8::1"), not host:port (issue #105) */
+					url_features->port.pos = -1;
+					host_is_ipv6 = 1;
+					host_is_bare_ipv6 = 1;
 				}
 
 				buffer_pos=-1;
@@ -280,7 +324,20 @@ void faup_features_find(faup_handler_t *fh, const char *url, const size_t url_le
 			    break;
 		    case ']':
 			    host_is_ipv6 = 0; /* We stop handle the special IPv6 case*/
+			    host_is_bare_ipv6 = 0;
 			    break;
+			case '\\':
+				/* Browsers treat a backslash like a slash after the host of http(s) and file
+				 * URLs ("http://github.com\contact", "file://c:\program.exe", issue #75).
+				 * We do the same, except for the "\/" escape some credentials use. */
+				if ((next_c != '/') && faup_features_exist(url_features->host)
+				    && (last_slash_meaning < FAUP_LAST_SLASH_AFTER_DOMAIN)
+				    && !faup_features_exist(url_features->resource_path)) {
+					last_slash_meaning = FAUP_LAST_SLASH_AFTER_DOMAIN;
+					url_features->resource_path.pos = current_pos;
+				}
+				buffer_pos=-1;
+				break;
 			default:
 				//fh->allocated_buf[buffer_pos] = c;
 				if (current_pos == 0) {
@@ -378,8 +435,11 @@ char *_get_feature_string(faup_handler_t *fh, faup_feature_t feature)
   char *retstring = NULL;
   if (feature.pos < 0) return NULL;
   if (feature.size <= 0) return NULL;
+  /* Never read outside of the URL buffer, whatever the decoder computed */
+  if ((size_t)feature.pos + feature.size > fh->faup.org_str_len) return NULL;
   
   retstring = malloc(feature.size + 1);
+  if (!retstring) return NULL;
   retstring[feature.size] = '\0';
   return memcpy(retstring, fh->faup.org_str + feature.pos, feature.size);
 }

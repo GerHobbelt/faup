@@ -15,6 +15,8 @@
 #include <string.h>
 #include <unistd.h>
 #include <errno.h>
+#include <limits.h>
+#include <sys/stat.h>
 
 #ifdef WIN32
 	#include "win32-getopt.h"
@@ -54,7 +56,9 @@ static char *readline(FILE *fp)
 
 	while (1) {
 		ch = fgetc(fp);
-		if (feof(fp)) {
+		if (ch == EOF) {
+			/* End of file, or a read error (e.g. the "file" is a directory):
+			 * feof() alone would spin forever on the latter. */
 			str[i] = '\0';
 			break;
 		}
@@ -64,12 +68,14 @@ static char *readline(FILE *fp)
 		}
 		str[i++] = ch;
 		if (i == len - 2) {
+			char *newstr;
 			len += step;
-			str = (char *)realloc(str, len);
-			if (str == NULL) {
-				fclose(fp);
-				return str;
+			newstr = (char *)realloc(str, len);
+			if (newstr == NULL) {
+				free(str);
+				return NULL;
 			}
+			str = newstr;
 		}
 	}
 
@@ -84,9 +90,13 @@ static int run_from_stream(faup_handler_t *fh, FILE *stream)
 		
 		if (fh->options->snapshot_name) {
 		  snapshot = faup_snapshot_open(fh->options->snapshot_name);
+		  if (!snapshot) {
+		    fprintf(stderr, "Cannot open the snapshot '%s'\n", fh->options->snapshot_name);
+		    return -1;
+		  }
 		}
 		
-		while (!feof(stream)) {
+		while (!feof(stream) && !ferror(stream)) {
 			strbuf = readline(stream);
 			if (!strbuf) {
 				break;
@@ -174,6 +184,29 @@ static int run_from_stream(faup_handler_t *fh, FILE *stream)
 }
 
 
+/* Append a module name to the -m list. The list is an array of pointers. */
+static int push_module_arg(faup_options_t *opts, const char *name)
+{
+	char **newargv;
+	char *copy;
+
+	newargv = realloc(opts->modules_argv, sizeof(char *) * (opts->modules_argc + 1));
+	if (!newargv) {
+		fprintf(stderr, "Error: cannot allocate the modules list\n");
+		return -1;
+	}
+	opts->modules_argv = newargv;
+	copy = strdup(name);
+	if (!copy) {
+		fprintf(stderr, "Error: cannot allocate the module name\n");
+		return -1;
+	}
+	opts->modules_argv[opts->modules_argc] = copy;
+	opts->modules_argc++;
+
+	return 0;
+}
+
 void print_help(char **argv)
 {
 	printf("\nUsage: %s [options] url|file\n\n", argv[0]);
@@ -188,7 +221,7 @@ void print_help(char **argv)
 	printf("-h\tprint this help\n");
 	printf("-l\tprefix with the line number (csv only)\n");
 #ifdef FAUP_LUA_MODULES
-	printf("-m\t{module1 module2 module3}\n\tLoad the modules in the given order.\n\tIf empty, load no modules. If this option is not provided, modules in the shared data in modules_enabled will be loaded by default\n");
+	printf("-m\t{module1.lua module2.lua ...}\n\tLoad the modules in the given order (a module that cannot be found is an error).\n\tThe last argument is the url or file to parse unless it ends with .lua. If this option is not provided, modules in the shared data in modules_enabled will be loaded by default\n");
 #endif
 	printf("-o {csv,json,module}\n\toutput csv or json at your convenience. You can also just let the modules handle it.\n");
 	printf("-p\tprint the header\n");
@@ -297,34 +330,33 @@ int main(int argc, char **argv)
 	    faup_opts->print_line = 1;
 	    break;
 	  case 'm':
-	  	for (optind--;optind < argc - 1;) {
-	  		// In case we parse the next option, we shall stop!
-	  		if (argv[optind][0] == '-') {
-	  			break;
-	  		} 
-
+#ifndef FAUP_LUA_MODULES
+	  	fprintf(stderr, "Error: this faup was built without Lua support, modules (-m) are not available.\n");
+	  	faup_options_free(faup_opts);
+	  	exit(1);
+#endif
+	  	/* Module names follow -m up to the next option. The last non-option argument
+	  	 * is the URL or file to parse unless it is itself a module (ends with ".lua"),
+	  	 * so that both "faup -m mod.lua url" and "cat urls | faup -m mod.lua" work. */
+	  	if (optarg[0] == '-') {
+	  		fprintf(stderr, "Error: -m requires a module name\n");
+	  		faup_options_free(faup_opts);
+	  		exit(1);
+	  	}
+	  	if (push_module_arg(faup_opts, optarg) < 0) {
+	  		exit(1);
+	  	}
+	  	has_module = 1;
+	  	while ((optind < argc) && (argv[optind][0] != '-')) {
+	  		size_t arglen = strlen(argv[optind]);
+	  		bool is_lua = (arglen > 4) && !strcmp(argv[optind] + arglen - 4, ".lua");
+	  		if ((optind == argc - 1) && !is_lua) {
+	  			break; /* the URL or file argument */
+	  		}
+	  		if (push_module_arg(faup_opts, argv[optind]) < 0) {
+	  			exit(1);
+	  		}
 	  		optind++;
-
-	  		if (!has_module) {
-	  			// This is our first argument
-	  			// we push our first arg: 'optarg'
-	  			faup_opts->modules_argv = realloc(faup_opts->modules_argv, faup_opts->modules_argc + 1);
-	  			faup_opts->modules_argv[faup_opts->modules_argc] = strdup(optarg);
-
-	  			faup_opts->modules_argc++;
-	  			has_module = 1;
-	  		}
-	  		
-
-	  		// In case we parse the next option, we shall stop!
-	  		// In case the next argument is the last, that means this is the url, not the module
-	  		if ((argv[optind][0] == '-') | (optind == argc - 1)) {
-	  			break;
-	  		}
-
-	  		faup_opts->modules_argv = realloc(faup_opts->modules_argv, faup_opts->modules_argc + 1);
-	  		faup_opts->modules_argv[faup_opts->modules_argc] = strdup(argv[optind]);
-	  		faup_opts->modules_argc++;
 	  	}
 
 	  	if (has_module) {
@@ -351,7 +383,14 @@ int main(int argc, char **argv)
 	    break;
 	  case 'r':
 	  	if (optarg) {
-		  faup_opts->number_of_chars_to_remove = strtod(optarg, NULL);
+		  char *endptr = NULL;
+		  long n = strtol(optarg, &endptr, 10);
+		  if ((endptr == optarg) || (*endptr != '\0') || (n < 0) || (n > INT_MAX)) {
+		    fprintf(stderr, "Invalid number of chars to remove: '%s'\n", optarg);
+		    faup_options_free(faup_opts);
+		    exit(1);
+		  }
+		  faup_opts->number_of_chars_to_remove = (int)n;
 		}
 		break;
 	  case 's':
@@ -363,9 +402,9 @@ int main(int argc, char **argv)
 	  	faup_options_disable_tld_above_one(faup_opts);
 	  	break;
 	  case 'u':
-	  	faup_tld_update();
+	  	ret = faup_tld_update();
 		faup_options_free(faup_opts);
-	  	exit(0);
+	  	exit(ret == 0 ? 0 : 1);
 	  	break;
 	  case 'v':
 	    printf("faup v%s\n", faup_get_version());
@@ -422,6 +461,19 @@ int main(int argc, char **argv)
 	if (!fh) {
 		fh = faup_init(faup_opts);
 	}
+	if (!fh) {
+		fprintf(stderr, "Error: cannot initialize faup\n");
+		faup_options_free(faup_opts);
+		exit(1);
+	}
+#ifdef FAUP_LUA_MODULES
+	if ((faup_opts->exec_modules == FAUP_MODULES_EXECARG) && !fh->modules) {
+		// The requested module(s) could not be loaded (issue #90)
+		faup_options_free(faup_opts);
+		faup_terminate(fh);
+		exit(1);
+	}
+#endif
 
 //	printf("Lart arg:'%s'\n", argv[optind+1]);
 
@@ -444,6 +496,13 @@ int main(int argc, char **argv)
 			if (strlen(argv[optind]) < FAUP_MAXPATHLEN) {
 				FILE *fp = fopen(argv[optind], "r");
 				if (fp) {
+					struct stat st;
+					if ((fstat(fileno(fp), &st) == 0) && S_ISDIR(st.st_mode)) {
+						fprintf(stderr, "Error: '%s' is a directory\n", argv[optind]);
+						fclose(fp);
+						ret = 1;
+						goto terminate;
+					}
 					faup_opts->input_source = FAUP_INPUT_SOURCE_FILE;
 					ret = run_from_stream(fh, fp);
 					fclose(fp);

@@ -93,7 +93,9 @@ faup_modules_t *faup_modules_load_from_datadir(void)
 		free(modules);
 		return NULL;
 	}
-	modules->module = malloc(sizeof(faup_module_t) * modules->nb_modules);
+	/* Zeroed: a slot whose registration fails (or is skipped) must be
+	 * safe to hand to faup_modules_terminate() */
+	modules->module = calloc(modules->nb_modules, sizeof(faup_module_t));
 	if (!modules->module) {
 		fprintf(stderr, "Cannot allocate modules->module!\n");
 		free(modules);
@@ -120,7 +122,7 @@ faup_modules_t *faup_modules_load_from_arg(char **argv, int argc)
 		fprintf(stderr, "Cannot allocate modules in %s\n", __FUNCTION__);
 		return NULL;
 	}
-	modules->module = malloc(sizeof(faup_module_t) * argc);
+	modules->module = calloc(argc, sizeof(faup_module_t));
 	modules->nb_modules = 0;
 	if (!modules->module) {
 		fprintf(stderr, "Cannot allocate modules->module in %s\n", __FUNCTION__);
@@ -145,17 +147,16 @@ faup_modules_t *faup_modules_load_from_arg(char **argv, int argc)
 			char *available_module = NULL;
 			char *module_to_load = argv[count];
 			
-			load_path = malloc(17 /* modules_available */ + 1 /* FAUP_OS_DIRSEP */ + strlen(module_to_load));
-			if (!load_path) {
-			  fprintf(stderr, "Cannot Allocate Modules Loading Path!");
+			retval = asprintf(&load_path, "modules_available%s%s", FAUP_OS_DIRSEP, module_to_load);
+			if (retval < 0) {
+			  fprintf(stderr, "Cannot Allocate Modules Loading Path!\n");
+			  faup_modules_terminate(modules);
 			  return NULL;
 			}
-			/* retval = asprintf(&load_path, "modules_available%s%s", FAUP_OS_DIRSEP, argv[count]); */
-			retval = asprintf(&load_path, "modules_available");
 			available_module = faup_datadir_get_file(load_path, false);
 			free(load_path);
 
-			fp = fopen(available_module, "r");
+			fp = available_module ? fopen(available_module, "r") : NULL;
 			if (fp) {
 				retval = faup_module_register(modules, NULL, available_module, NULL, count - modules_that_do_not_count);
 				if (retval == 0) {
@@ -165,8 +166,14 @@ faup_modules_t *faup_modules_load_from_arg(char **argv, int argc)
 				}
 				fclose(fp);
 			} else {
-				fprintf(stderr, "Cannot register the module '%s': Not found in modules_available nor local path!\n", argv[count]);
+				// A requested module that cannot be loaded is an error, not something to
+				// silently skip (issue #90)
+				fprintf(stderr, "Cannot load the module '%s': not found in modules_available nor as a local file!\n", argv[count]);
+				free(available_module);
+				faup_modules_terminate(modules);
+				return NULL;
 			}
+			free(available_module);
 
 		}
 
@@ -216,7 +223,13 @@ int faup_module_register(faup_modules_t *modules, char *modules_dir, char *modul
 
 err:
 	fprintf(stderr, "*** Error(%s): %s\n", __FUNCTION__, lua_tostring(modules->module[count].lua_state, -1));
+	/* Leave the slot empty and consistent: faup_modules_terminate() walks every slot */
+	lua_close(modules->module[count].lua_state);
+	modules->module[count].lua_state = NULL;
 	free(modules->module[count].module_path);
+	modules->module[count].module_path = NULL;
+	free(modules->module[count].module_name);
+	modules->module[count].module_name = NULL;
 	return -1;
 }
 
@@ -233,14 +246,15 @@ int faup_modules_foreach_filelist(faup_modules_t *modules, char *force_path, int
 	} else {
 		modules_dir = force_path;
 	}
-	modules_dir_fp = opendir(modules_dir);
+	modules_dir_fp = modules_dir ? opendir(modules_dir) : NULL;
 	if (!modules_dir_fp) {
-		free(modules_dir);
+		if (!force_path) {
+			free(modules_dir);
+		}
 		return -1;
 	}
 
-	modules_dir_file = readdir(modules_dir_fp);
-	while (modules_dir_file) {
+	while ((modules_dir_file = readdir(modules_dir_fp)) != NULL) {
 		if (modules_dir_file->d_name[0] != '.') {
 			size_t filelen = strlen(modules_dir_file->d_name);
 			if (filelen > FAUP_MODULE_NAME_MAXLEN) {
@@ -252,7 +266,6 @@ int faup_modules_foreach_filelist(faup_modules_t *modules, char *force_path, int
 			if (cb_modules_foreach) cb_modules_foreach(modules, modules_dir, modules_dir_file->d_name, user_data, count);
 			count++;
 		}
-		modules_dir_file = readdir(modules_dir_fp);
 	}
 	closedir(modules_dir_fp);
 
@@ -290,6 +303,11 @@ faup_modules_transformed_url_t *faup_modules_decode_url_start(faup_handler_t con
 
 	// For every loaded module, we run the function 'faup_url_in'
 	for (count=0; count < modules->nb_modules; count++) {
+			// Drop what the previous URL left on the Lua stack (the faup_url_in result and the
+			// faup_output results stay there until now because faup keeps pointers into them).
+			// Without this the stack grows with every URL until Lua aborts (issue #89).
+			lua_settop(modules->module[count].lua_state, 0);
+
 			lua_getglobal(modules->module[count].lua_state, "faup_url_in");
 			if (!new_url) {
 				lua_pushstring(modules->module[count].lua_state, url);
@@ -299,9 +317,8 @@ faup_modules_transformed_url_t *faup_modules_decode_url_start(faup_handler_t con
 			retval = lua_pcall(modules->module[count].lua_state, 1, 1, 0);
 			if (retval) {
 				// This module has no faup_url_in function. Nothing wrong here, we can continue
+				lua_settop(modules->module[count].lua_state, 0);
 				continue;
-				//fprintf(stderr, "*** Error(%s): %s\n", __FUNCTION__, lua_tostring(modules->module[count].lua_state, -1));
-				//return NULL;
 			}
 
 			new_url = lua_tostring(modules->module[count].lua_state, -1);	
@@ -369,8 +386,8 @@ bool faup_modules_url_output(faup_handler_t *fh, FILE* out)
 	for (count = 0; count < modules->nb_modules; count++) {
 		lua_getglobal(modules->module[count].lua_state, "faup_output");
 		if(!lua_isfunction(modules->module[count].lua_state, -1)) {
-			//printf("No such function: 'faup_output'\n");
 			// Since that function does not exists in the module, we skip it!
+			lua_pop(modules->module[count].lua_state, 1);
 			continue;
 		}
 
@@ -395,8 +412,12 @@ bool faup_modules_url_output(faup_handler_t *fh, FILE* out)
 		_faup_add_keyvalstr_dict(modules, count, "url_type", faup_output_get_string_from_url_type(fh));
 		
 
-		// If the function does not exists, we just ignore it
+		// The two results stay on the stack until the next URL: fh->faup.org_str may point into them
 		retval = lua_pcall(modules->module[count].lua_state, 2, 2, 0);
+		if (retval != 0) {
+			fprintf(stderr, "*** Error(%s)[in script:%s]: %s\n", __FUNCTION__, modules->module[count].module_path, lua_tostring(modules->module[count].lua_state, -1));
+			lua_pop(modules->module[count].lua_state, 1);
+		}
 		if (retval == 0) {
 			module_executed = true;
 			transformed_url = lua_tostring(modules->module[count].lua_state, -1);
